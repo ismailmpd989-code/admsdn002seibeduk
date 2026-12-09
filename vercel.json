@@ -6,7 +6,7 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 30,
-      "includeFiles": "{dist/index.html,public/sims-latest-snapshot.json}"
+      "includeFiles": "public/sims-latest-snapshot.json"
     }
   },
   "rewrites": [
