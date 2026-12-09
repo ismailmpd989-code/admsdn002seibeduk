@@ -1,7 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 30,
+      "includeFiles": "{dist/index.html,public/sims-latest-snapshot.json}"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -12,7 +19,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|health$).*)",
       "destination": "/index.html"
     }
   ]

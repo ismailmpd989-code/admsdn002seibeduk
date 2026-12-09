@@ -17,15 +17,24 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 app.use(express.json({ limit: '30mb' }));
 
-// Initialize GoogleGenAI SDK with server telemetry header
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let cachedAiClient: GoogleGenAI | null = null;
+function getAiClient(): GoogleGenAI {
+  if (!cachedAiClient) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new Error('GEMINI_API_KEY belum dikonfigurasi di environment server.');
+    }
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAiClient;
+}
 
 type OpsiPgType = 'ABC' | 'ABCD' | 'ABCDE';
 type LevelKognitifType = 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'C6';
@@ -1163,7 +1172,7 @@ Kembalikan JSON dengan struktur:
 
 PENTING: Hanya kembalikan output valid JSON tanpa teks pembuka atau penutup markdown (tanpa \`\`\`json).`;
 
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
@@ -1356,7 +1365,7 @@ Aturan Wajib:
 4. DILARANG menggunakan <script>, <foreignObject>, atau URL eksternal.
 5. Jangan menyertakan kunci jawaban secara langsung di dalam gambar.`;
 
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
@@ -1867,7 +1876,16 @@ export const injectQuery = (url) => url;
   });
 }
 
-if (!process.env.VERCEL) {
+if (process.env.VERCEL) {
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.resolve(distPath, 'index.html');
+  if (fs.existsSync(distIndexPath)) {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndexPath);
+    });
+  }
+} else {
   startServer();
 }
 
