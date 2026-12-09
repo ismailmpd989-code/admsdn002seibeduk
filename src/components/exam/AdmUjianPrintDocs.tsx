@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AdmUjianSection,
   AdmUjianState,
@@ -110,14 +110,20 @@ export const AdmUjianPrintDocs: React.FC<AdmUjianPrintDocsProps> = ({
   const [newTatibPeserta, setNewTatibPeserta] = useState('');
   const [newTatibPengawas, setNewTatibPengawas] = useState('');
 
+  useEffect(() => {
+    if (selectedRoomId !== 'all' && !state.rooms.some((r) => r.id === selectedRoomId)) {
+      setSelectedRoomId(state.rooms[0]?.id || 'all');
+    }
+  }, [state.rooms, selectedRoomId]);
+
   const activeRoom = useMemo(() => {
     return (
       state.rooms.find((r) => r.id === selectedRoomId) ||
       state.rooms[0] || {
-        id: 'ruang-01',
-        kodeRuang: 'R-01',
-        namaRuang: 'Ruang Ujian 01',
-        lokasi: 'Ruang Kelas',
+        id: 'ruang-kelas-1a',
+        kodeRuang: 'R-1A',
+        namaRuang: 'Ruang Kelas 1A',
+        lokasi: 'Ruang Belajar Kelas 1A',
         kapasitas: 16,
         kolomMeja: 4,
         pengawas1: 'Pengawas 1',
@@ -211,11 +217,14 @@ export const AdmUjianPrintDocs: React.FC<AdmUjianPrintDocsProps> = ({
               {(section === 'kartu_peserta' || section === 'label_meja') && (
                 <option value="all">Semua Ruang ({state.participants.length} Peserta)</option>
               )}
-              {state.rooms.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.kodeRuang} - {r.namaRuang}
-                </option>
-              ))}
+              {state.rooms.map((r) => {
+                const count = state.participants.filter((p) => p.ruangId === r.id).length;
+                return (
+                  <option key={r.id} value={r.id}>
+                    {r.kodeRuang} - {r.namaRuang} ({count} Siswa)
+                  </option>
+                );
+              })}
             </select>
           )}
 

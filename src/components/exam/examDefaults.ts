@@ -1,5 +1,11 @@
 import { SchoolProfile, Student, Teacher } from '../../types';
-import { AdmUjianState, ExamCommitteeMember, ExamParticipant, ExamRoom } from '../../types/exam';
+import {
+  AdmUjianState,
+  ExamCommitteeMember,
+  ExamParticipant,
+  ExamRoom,
+  ExamSettings,
+} from '../../types/exam';
 import { formatTeacherDisplayName } from '../../utils/teacherHelpers';
 
 export const ADM_UJIAN_STORAGE_KEY = 'sims_sd_adm_ujian_v1';
@@ -49,46 +55,254 @@ export const DEFAULT_TATA_TERTIB_PENGAWAS: string[] = [
   'Setelah waktu berakhir, pengawas mengumpulkan lembar jawaban, memasukkannya ke amplop hasil, dan mengisi Berita Acara Ujian.',
 ];
 
-export const createInitialAdmUjianState = (
-  schoolProfile: SchoolProfile,
-  students: Student[],
-  teachers: Teacher[]
-): AdmUjianState => {
+export const normalizeRombelName = (raw?: string): string => {
+  const cleaned = (raw || '').replace(/\s+/g, ' ').trim();
+  return cleaned || 'Tanpa Kelas';
+};
+
+const buildRombelSlug = (kelas: string): string => {
+  const slug = kelas
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'umum';
+};
+
+const buildRombelShortCode = (kelas: string, index: number): string => {
+  const withoutKelas = kelas.replace(/^kelas\s+/i, '').trim();
+  const compact = withoutKelas.replace(/[^a-zA-Z0-9]+/g, '').toUpperCase();
+  if (compact && compact.length <= 6) {
+    return `R-${compact}`;
+  }
+  return `R-${String(index + 1).padStart(2, '0')}`;
+};
+
+const pickRoomSupervisors = (
+  kelas: string,
+  teachers: Teacher[],
+  roomIdx: number
+): { pengawas1?: Teacher; pengawas2?: Teacher } => {
   const activeTeachers = teachers.filter((t) => t.isActive);
-  const ketua = activeTeachers[1] || activeTeachers[0];
-  const pengawasA = activeTeachers[2] || activeTeachers[0];
-  const pengawasB = activeTeachers[3] || activeTeachers[1] || activeTeachers[0];
-  const pengawasC = activeTeachers[4] || activeTeachers[0];
-  const pengawasD = activeTeachers[5] || activeTeachers[1] || activeTeachers[0];
+  const pool = activeTeachers.length > 0 ? activeTeachers : teachers;
+  if (pool.length === 0) return {};
 
-  const rooms: ExamRoom[] = [
-    {
-      id: 'ruang-01',
-      kodeRuang: 'R-01',
-      namaRuang: 'Ruang Ujian 01',
-      lokasi: 'Gedung Utama Lantai 1 (Ruang Kelas 6A)',
-      kapasitas: 16,
-      kolomMeja: 4,
-      pengawas1: pengawasA ? formatTeacherDisplayName(pengawasA) : 'Guru Pengawas 1',
-      nipPengawas1: pengawasA?.nip || '-',
-      pengawas2: pengawasB ? formatTeacherDisplayName(pengawasB) : 'Guru Pengawas 2',
-      nipPengawas2: pengawasB?.nip || '-',
-    },
-    {
-      id: 'ruang-02',
-      kodeRuang: 'R-02',
-      namaRuang: 'Ruang Ujian 02',
-      lokasi: 'Gedung Utama Lantai 1 (Ruang Kelas 6B)',
-      kapasitas: 16,
-      kolomMeja: 4,
-      pengawas1: pengawasC ? formatTeacherDisplayName(pengawasC) : 'Guru Pengawas 3',
-      nipPengawas1: pengawasC?.nip || '-',
-      pengawas2: pengawasD ? formatTeacherDisplayName(pengawasD) : 'Guru Pengawas 4',
-      nipPengawas2: pengawasD?.nip || '-',
-    },
-  ];
+  const shortToken = kelas.replace(/^kelas\s+/i, '').trim().toLowerCase();
+  const fullToken = kelas.trim().toLowerCase();
 
-  const committee: ExamCommitteeMember[] = [
+  const waliIdx = pool.findIndex((t) => {
+    const info = `${t.jabatan || ''} ${t.mataPelajaran || ''}`.toLowerCase();
+    return (
+      (fullToken && info.includes(fullToken)) ||
+      (shortToken &&
+        (info.includes(`kelas ${shortToken}`) ||
+          info.includes(`guru ${shortToken}`) ||
+          info.endsWith(shortToken)))
+    );
+  });
+
+  const idx1 = waliIdx >= 0 ? waliIdx : roomIdx % pool.length;
+  const pengawas1 = pool[idx1];
+  const idx2 = pool.length > 1 ? (idx1 + 1) % pool.length : idx1;
+  const pengawas2 = pool.length > 1 ? pool[idx2] : undefined;
+
+  return { pengawas1, pengawas2 };
+};
+
+const pickKetuaPanitia = (teachers: Teacher[]): Teacher | undefined => {
+  const activeTeachers = teachers.filter((t) => t.isActive);
+  const pool = activeTeachers.length > 0 ? activeTeachers : teachers;
+  return pool[1] || pool[0];
+};
+
+export const syncExamSettingsWithSchool = (
+  prevSettings: Partial<ExamSettings> | undefined,
+  schoolProfile: SchoolProfile,
+  teachers: Teacher[]
+): ExamSettings => {
+  const ketua = pickKetuaPanitia(teachers);
+  const kota = schoolProfile.kotaKabupaten || 'Kota Batam';
+  const defaultKotaTanggal = `${kota}, ${new Date().toLocaleDateString('id-ID', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  })}`;
+
+  return {
+    namaUjian: prevSettings?.namaUjian || 'Sumatif Akhir Semester (SAS)',
+    singkatanUjian: prevSettings?.singkatanUjian || 'SAS',
+    tahunAjaran: schoolProfile.tahunAjaranAktif || prevSettings?.tahunAjaran || '2026/2027',
+    semester: schoolProfile.semesterAktif || prevSettings?.semester || 'Ganjil',
+    kotaTanggal: prevSettings?.kotaTanggal || defaultKotaTanggal,
+    kopBaris1: `PEMERINTAH ${kota.toUpperCase()} - DINAS PENDIDIKAN`,
+    kopBaris2: schoolProfile.namaSekolah.toUpperCase(),
+    kopBaris3: `${schoolProfile.alamat}, ${kota} ${schoolProfile.kodePos} | Telp. ${schoolProfile.telepon} | Email: ${schoolProfile.email}`,
+    kopBaris4: `NPSN: ${schoolProfile.npsn} · Akreditasi: ${schoolProfile.akreditasi} · Website: ${schoolProfile.website}`,
+    namaSekolah: schoolProfile.namaSekolah,
+    npsn: schoolProfile.npsn,
+    kepalaSekolah: schoolProfile.kepalaSekolah,
+    nipKepalaSekolah: schoolProfile.nipKepalaSekolah,
+    ketuaPanitia: ketua
+      ? formatTeacherDisplayName(ketua)
+      : prevSettings?.ketuaPanitia || 'Ketua Panitia Ujian',
+    nipKetuaPanitia: ketua?.nip || prevSettings?.nipKetuaPanitia || '-',
+  };
+};
+
+export const buildRombelRoomsAndParticipants = ({
+  students,
+  teachers,
+  existingRooms = [],
+  existingParticipants = [],
+  filterKelas = 'all',
+}: {
+  students: Student[];
+  teachers: Teacher[];
+  existingRooms?: ExamRoom[];
+  existingParticipants?: ExamParticipant[];
+  filterKelas?: string;
+}): { rooms: ExamRoom[]; participants: ExamParticipant[] } => {
+  const activeStudents = students.filter(
+    (s) => s.status === 'Aktif' && (filterKelas === 'all' || normalizeRombelName(s.kelas) === filterKelas)
+  );
+
+  if (activeStudents.length === 0) {
+    const { pengawas1, pengawas2 } = pickRoomSupervisors('Kelas 1A', teachers, 0);
+    return {
+      rooms: [
+        {
+          id: 'ruang-kelas-1a',
+          kodeRuang: 'R-1A',
+          namaRuang: 'Ruang Kelas 1A',
+          lokasi: 'Ruang Belajar Kelas 1A',
+          kapasitas: 16,
+          kolomMeja: 4,
+          pengawas1: pengawas1 ? formatTeacherDisplayName(pengawas1) : 'Guru Pengawas 1',
+          nipPengawas1: pengawas1?.nip || '-',
+          pengawas2: pengawas2 ? formatTeacherDisplayName(pengawas2) : 'Guru Pengawas 2',
+          nipPengawas2: pengawas2?.nip || '-',
+        },
+      ],
+      participants: [],
+    };
+  }
+
+  // Kelompokkan siswa berdasarkan kelas / rombel masing-masing
+  const groupedMap = new Map<string, Student[]>();
+  activeStudents.forEach((student) => {
+    const rombel = normalizeRombelName(student.kelas);
+    const list = groupedMap.get(rombel) || [];
+    list.push(student);
+    groupedMap.set(rombel, list);
+  });
+
+  const sortedRombels = Array.from(groupedMap.keys()).sort((a, b) =>
+    a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' })
+  );
+
+  const usedRoomIds = new Set<string>();
+  const usedRoomCodes = new Set<string>();
+  const existingParticipantByStudentId = new Map<string, ExamParticipant>();
+  const existingParticipantByNisn = new Map<string, ExamParticipant>();
+
+  existingParticipants.forEach((p) => {
+    if (p.asalSiswaId) existingParticipantByStudentId.set(p.asalSiswaId, p);
+    if (p.nisn) existingParticipantByNisn.set(p.nisn, p);
+  });
+
+  const rooms: ExamRoom[] = [];
+  const participants: ExamParticipant[] = [];
+
+  sortedRombels.forEach((rombel, roomIdx) => {
+    const groupStudents = [...(groupedMap.get(rombel) || [])].sort((a, b) =>
+      a.namaLengkap.localeCompare(b.namaLengkap, 'id', { sensitivity: 'base' })
+    );
+
+    const baseSlug = buildRombelSlug(rombel);
+    let roomId = `ruang-${baseSlug}`;
+    if (usedRoomIds.has(roomId)) {
+      roomId = `ruang-${baseSlug}-${roomIdx + 1}`;
+    }
+    usedRoomIds.add(roomId);
+
+    let kodeRuang = buildRombelShortCode(rombel, roomIdx);
+    if (usedRoomCodes.has(kodeRuang)) {
+      kodeRuang = `R-${String(roomIdx + 1).padStart(2, '0')}`;
+    }
+    usedRoomCodes.add(kodeRuang);
+
+    const namaRuang = /^ruang\s/i.test(rombel) ? rombel : `Ruang ${rombel}`;
+    const existingMatch = existingRooms.find(
+      (r) =>
+        r.id === roomId ||
+        r.kodeRuang.toLowerCase() === kodeRuang.toLowerCase() ||
+        r.namaRuang.toLowerCase() === namaRuang.toLowerCase()
+    );
+
+    const { pengawas1, pengawas2 } = pickRoomSupervisors(rombel, teachers, roomIdx);
+    const neededCapacity = Math.max(8, Math.ceil(groupStudents.length / 4) * 4);
+    const hasCustomPengawas1 =
+      existingMatch?.pengawas1 &&
+      !existingMatch.pengawas1.startsWith('Guru Pengawas') &&
+      existingMatch.pengawas1.trim() !== '';
+    const hasCustomPengawas2 =
+      existingMatch?.pengawas2 &&
+      !existingMatch.pengawas2.startsWith('Guru Pengawas') &&
+      existingMatch.pengawas2.trim() !== '';
+
+    rooms.push({
+      id: roomId,
+      kodeRuang,
+      namaRuang,
+      lokasi: existingMatch?.lokasi || `Ruang Belajar ${rombel}`,
+      kapasitas: Math.max(existingMatch?.kapasitas || 0, neededCapacity),
+      kolomMeja: existingMatch?.kolomMeja || 4,
+      pengawas1: pengawas1
+        ? formatTeacherDisplayName(pengawas1)
+        : hasCustomPengawas1
+          ? existingMatch!.pengawas1
+          : 'Guru Pengawas 1',
+      nipPengawas1: pengawas1?.nip || existingMatch?.nipPengawas1 || '-',
+      pengawas2: pengawas2
+        ? formatTeacherDisplayName(pengawas2)
+        : hasCustomPengawas2
+          ? existingMatch!.pengawas2
+          : 'Guru Pengawas 2',
+      nipPengawas2: pengawas2?.nip || existingMatch?.nipPengawas2 || '-',
+    });
+
+    groupStudents.forEach((s, seatIdx) => {
+      const safeSid = s.id && s.id !== 'undefined' ? s.id : `std-${roomIdx + 1}-${seatIdx + 1}`;
+      const matchedExisting =
+        existingParticipantByStudentId.get(safeSid) ||
+        (s.nisn ? existingParticipantByNisn.get(s.nisn) : undefined);
+
+      participants.push({
+        id: `peserta-${safeSid}`,
+        nomorPeserta: `26-${String(roomIdx + 1).padStart(2, '0')}-${String(seatIdx + 1).padStart(3, '0')}`,
+        nisn: s.nisn || matchedExisting?.nisn || '-',
+        namaLengkap: s.namaLengkap,
+        kelas: rombel,
+        jenisKelamin: s.jenisKelamin,
+        tempatTanggalLahir: `${s.tempatLahir || 'Batam'}, ${s.tanggalLahir || '-'}`,
+        ruangId: roomId,
+        nomorMeja: seatIdx + 1,
+        asalSiswaId: safeSid,
+      });
+    });
+  });
+
+  return { rooms, participants };
+};
+
+export const buildCommitteeFromMasterData = (
+  schoolProfile: SchoolProfile,
+  teachers: Teacher[],
+  rooms: ExamRoom[],
+  existingCommittee: ExamCommitteeMember[] = []
+): ExamCommitteeMember[] => {
+  const ketua = pickKetuaPanitia(teachers);
+
+  const autoCommittee: ExamCommitteeMember[] = [
     {
       id: 'pan-1',
       namaLengkap: schoolProfile.kepalaSekolah,
@@ -107,70 +321,156 @@ export const createInitialAdmUjianState = (
       ruangTugas: 'Sekretariat',
       noKartu: 'PAN-002',
     },
-    {
-      id: 'pan-3',
-      namaLengkap: pengawasA ? formatTeacherDisplayName(pengawasA) : 'Pengawas Ruang 01',
-      nip: pengawasA?.nip || '-',
-      jabatanPanitia: 'Pengawas Ruang',
-      tugas: 'Pengawas Sesi Ujian Ruang 01',
-      ruangTugas: 'Ruang Ujian 01',
-      noKartu: 'PGW-001',
-    },
-    {
-      id: 'pan-4',
-      namaLengkap: pengawasC ? formatTeacherDisplayName(pengawasC) : 'Pengawas Ruang 02',
-      nip: pengawasC?.nip || '-',
-      jabatanPanitia: 'Pengawas Ruang',
-      tugas: 'Pengawas Sesi Ujian Ruang 02',
-      ruangTugas: 'Ruang Ujian 02',
-      noKartu: 'PGW-002',
-    },
   ];
 
-  const sourceStudents = students.filter((s) => s.status === 'Aktif').slice(0, 24);
-  const participants: ExamParticipant[] =
-    sourceStudents.length >= 6
-      ? sourceStudents.map((s, idx) => {
-          const roomIndex = idx < 12 ? 0 : 1;
-          const meja = roomIndex === 0 ? idx + 1 : idx - 11;
-          const safeSid = s.id && s.id !== 'undefined' ? s.id : `std-${idx + 1}`;
-          return {
-            id: `peserta-${safeSid}-${idx + 1}`,
-            nomorPeserta: `26-${String(roomIndex + 1).padStart(2, '0')}-${String(idx + 1).padStart(3, '0')}`,
-            nisn: s.nisn,
-            namaLengkap: s.namaLengkap,
-            kelas: s.kelas,
-            jenisKelamin: s.jenisKelamin,
-            tempatTanggalLahir: `${s.tempatLahir}, ${s.tanggalLahir}`,
-            ruangId: rooms[roomIndex].id,
-            nomorMeja: meja,
-            asalSiswaId: safeSid,
-          };
-        })
-      : buildDemoParticipants(rooms);
+  rooms.forEach((room, idx) => {
+    autoCommittee.push({
+      id: `pan-ruang-${room.id}`,
+      namaLengkap: room.pengawas1 || `Pengawas ${room.namaRuang}`,
+      nip: room.nipPengawas1 || '-',
+      jabatanPanitia: 'Pengawas Ruang',
+      tugas: `Pengawas Sesi Ujian ${room.namaRuang}`,
+      ruangTugas: room.namaRuang,
+      noKartu: `PGW-${String(idx + 1).padStart(3, '0')}`,
+    });
+  });
+
+  // Pertahankan anggota tambahan manual yang bukan entri otomatis pan-1/pan-2/pan-ruang-*
+  const customManual = existingCommittee.filter(
+    (m) =>
+      m.id !== 'pan-1' &&
+      m.id !== 'pan-2' &&
+      !m.id.startsWith('pan-ruang-') &&
+      !/^pan-[34]$/.test(m.id)
+  );
+
+  return [...autoCommittee, ...customManual];
+};
+
+export const syncAdmUjianWithMasterData = ({
+  prev,
+  schoolProfile,
+  students,
+  teachers,
+  filterKelas = 'all',
+}: {
+  prev?: AdmUjianState;
+  schoolProfile: SchoolProfile;
+  students: Student[];
+  teachers: Teacher[];
+  filterKelas?: string;
+}): AdmUjianState => {
+  const base = prev || createInitialAdmUjianState(schoolProfile, students, teachers);
+  const settings = syncExamSettingsWithSchool(base.settings, schoolProfile, teachers);
+  const { rooms, participants } = buildRombelRoomsAndParticipants({
+    students,
+    teachers,
+    existingRooms: base.rooms,
+    existingParticipants: base.participants,
+    filterKelas,
+  });
+
+  const committee = buildCommitteeFromMasterData(
+    schoolProfile,
+    teachers,
+    rooms,
+    base.committee
+  );
+
+  const firstRoom = rooms[0];
+  const validBeritaRoom =
+    rooms.find((r) => r.id === base.beritaAcara?.ruangId) || firstRoom;
+  const validAmplopRoom =
+    rooms.find((r) => r.id === base.amplopSoal?.ruangId) || firstRoom;
+  const amplopCount = participants.filter((p) => p.ruangId === validAmplopRoom?.id).length;
 
   return {
-    settings: {
-      namaUjian: 'Sumatif Akhir Semester (SAS)',
-      singkatanUjian: 'SAS',
-      tahunAjaran: schoolProfile.tahunAjaranAktif || '2026/2027',
-      semester: schoolProfile.semesterAktif || 'Ganjil',
-      kotaTanggal: `${schoolProfile.kotaKabupaten || 'Kota Batam'}, ${new Date().toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      })}`,
-      kopBaris1: `PEMERINTAH ${schoolProfile.kotaKabupaten ? schoolProfile.kotaKabupaten.toUpperCase() : 'KOTA BATAM'} - DINAS PENDIDIKAN`,
-      kopBaris2: schoolProfile.namaSekolah.toUpperCase(),
-      kopBaris3: `${schoolProfile.alamat}, ${schoolProfile.kotaKabupaten} ${schoolProfile.kodePos} | Telp. ${schoolProfile.telepon} | Email: ${schoolProfile.email}`,
-      kopBaris4: `NPSN: ${schoolProfile.npsn} · Akreditasi: ${schoolProfile.akreditasi} · Website: ${schoolProfile.website}`,
-      namaSekolah: schoolProfile.namaSekolah,
-      npsn: schoolProfile.npsn,
-      kepalaSekolah: schoolProfile.kepalaSekolah,
-      nipKepalaSekolah: schoolProfile.nipKepalaSekolah,
-      ketuaPanitia: ketua ? formatTeacherDisplayName(ketua) : 'Ketua Panitia Ujian',
-      nipKetuaPanitia: ketua?.nip || '-',
+    ...base,
+    settings,
+    rooms,
+    participants,
+    committee,
+    beritaAcara: {
+      ...base.beritaAcara,
+      nomorBeritaAcara: base.beritaAcara?.nomorBeritaAcara || `BA-${settings.singkatanUjian}/${schoolProfile.npsn}/XII/2026`,
+      ruangId: validBeritaRoom?.id || firstRoom?.id || 'ruang-kelas-1a',
     },
+    amplopSoal: {
+      ...base.amplopSoal,
+      ruangId: validAmplopRoom?.id || firstRoom?.id || 'ruang-kelas-1a',
+      jumlahNaskah: amplopCount > 0 ? amplopCount : base.amplopSoal.jumlahNaskah,
+      jumlahLembarJawab: amplopCount > 0 ? amplopCount + (base.amplopSoal.jumlahCadangan || 2) : base.amplopSoal.jumlahLembarJawab,
+      kelasTarget:
+        validAmplopRoom?.namaRuang.replace(/^Ruang\s+/i, '') || base.amplopSoal.kelasTarget,
+    },
+    lastSavedAt: new Date().toISOString(),
+  };
+};
+
+export const createInitialAdmUjianState = (
+  schoolProfile: SchoolProfile,
+  students: Student[],
+  teachers: Teacher[]
+): AdmUjianState => {
+  const settings = syncExamSettingsWithSchool(undefined, schoolProfile, teachers);
+  const activeStudents = students.filter((s) => s.status === 'Aktif');
+
+  let rooms: ExamRoom[];
+  let participants: ExamParticipant[];
+
+  if (activeStudents.length > 0) {
+    const built = buildRombelRoomsAndParticipants({
+      students: activeStudents,
+      teachers,
+    });
+    rooms = built.rooms;
+    participants = built.participants;
+  } else {
+    const rombel6a = pickRoomSupervisors('Kelas 6A', teachers, 0);
+    const rombel6b = pickRoomSupervisors('Kelas 6B', teachers, 1);
+    rooms = [
+      {
+        id: 'ruang-kelas-6a',
+        kodeRuang: 'R-6A',
+        namaRuang: 'Ruang Kelas 6A',
+        lokasi: 'Ruang Belajar Kelas 6A',
+        kapasitas: 16,
+        kolomMeja: 4,
+        pengawas1: rombel6a.pengawas1
+          ? formatTeacherDisplayName(rombel6a.pengawas1)
+          : 'Guru Pengawas 1',
+        nipPengawas1: rombel6a.pengawas1?.nip || '-',
+        pengawas2: rombel6a.pengawas2
+          ? formatTeacherDisplayName(rombel6a.pengawas2)
+          : 'Guru Pengawas 2',
+        nipPengawas2: rombel6a.pengawas2?.nip || '-',
+      },
+      {
+        id: 'ruang-kelas-6b',
+        kodeRuang: 'R-6B',
+        namaRuang: 'Ruang Kelas 6B',
+        lokasi: 'Ruang Belajar Kelas 6B',
+        kapasitas: 16,
+        kolomMeja: 4,
+        pengawas1: rombel6b.pengawas1
+          ? formatTeacherDisplayName(rombel6b.pengawas1)
+          : 'Guru Pengawas 3',
+        nipPengawas1: rombel6b.pengawas1?.nip || '-',
+        pengawas2: rombel6b.pengawas2
+          ? formatTeacherDisplayName(rombel6b.pengawas2)
+          : 'Guru Pengawas 4',
+        nipPengawas2: rombel6b.pengawas2?.nip || '-',
+      },
+    ];
+    participants = buildDemoParticipants(rooms);
+  }
+
+  const committee = buildCommitteeFromMasterData(schoolProfile, teachers, rooms);
+  const firstRoom = rooms[0];
+  const firstRoomCount = participants.filter((p) => p.ruangId === firstRoom?.id).length;
+
+  return {
+    settings,
     participants,
     rooms,
     committee,
@@ -236,22 +536,23 @@ export const createInitialAdmUjianState = (
       nomorBeritaAcara: `BA-SAS/${schoolProfile.npsn}/XII/2026`,
       hariTanggal: 'Senin, 7 Desember 2026',
       waktuPelaksanaan: '07.30 - 09.00 WIB',
-      ruangId: 'ruang-01',
+      ruangId: firstRoom?.id || 'ruang-kelas-1a',
       mataPelajaran: 'Bahasa Indonesia',
       nomorTidakHadir: 'Tidak ada (Semua peserta hadir)',
-      catatanKejadian: 'Pelaksanaan ujian berjalan dengan tertib, aman, dan lancar tanpa kendala teknis.',
+      catatanKejadian:
+        'Pelaksanaan ujian berjalan dengan tertib, aman, dan lancar tanpa kendala teknis.',
     },
     amplopSoal: {
       mataPelajaran: 'Bahasa Indonesia',
       kodeMapel: 'BIND-03',
-      kelasTarget: 'Kelas 6A & 6B',
+      kelasTarget: firstRoom?.namaRuang.replace(/^Ruang\s+/i, '') || 'Kelas 1A',
       hariTanggal: 'Selasa, 8 Desember 2026',
       waktu: '07.30 - 09.00 WIB (90 Menit)',
-      ruangId: 'ruang-01',
-      jumlahNaskah: 12,
+      ruangId: firstRoom?.id || 'ruang-kelas-1a',
+      jumlahNaskah: firstRoomCount || 12,
       jumlahCadangan: 2,
-      jumlahLembarJawab: 14,
-      kodeAmplop: 'AMP-SAS-R01-BIND',
+      jumlahLembarJawab: (firstRoomCount || 12) + 2,
+      kodeAmplop: `AMP-SAS-${firstRoom?.kodeRuang || 'R01'}-BIND`,
       catatanPengawas: 'Pastikan segel amplop diperiksa bersama peserta sebelum dibuka.',
     },
     lastSavedAt: new Date().toISOString(),
@@ -259,21 +560,28 @@ export const createInitialAdmUjianState = (
 };
 
 export const buildDemoParticipants = (rooms: ExamRoom[]): ExamParticipant[] => {
-  const r1 = rooms[0]?.id || 'ruang-01';
-  const r2 = rooms[1]?.id || r1;
+  const room6a =
+    rooms.find((r) => r.namaRuang.toLowerCase().includes('6a')) || rooms[0];
+  const room6b =
+    rooms.find((r) => r.namaRuang.toLowerCase().includes('6b')) || rooms[1] || room6a;
+
+  let seat6a = 0;
+  let seat6b = 0;
 
   return DEMO_STUDENT_NAMES.map((item, idx) => {
-    const isFirstRoom = idx < 12;
+    const is6a = item.kelas === 'Kelas 6A';
+    const seatNo = is6a ? ++seat6a : ++seat6b;
+    const roomNo = is6a ? '01' : '02';
     return {
       id: `demo-peserta-${idx + 1}`,
-      nomorPeserta: `26-${isFirstRoom ? '01' : '02'}-${String(idx + 1).padStart(3, '0')}`,
+      nomorPeserta: `26-${roomNo}-${String(seatNo).padStart(3, '0')}`,
       nisn: `01584${String(10000 + idx * 137).slice(0, 5)}`,
       namaLengkap: item.nama,
       kelas: item.kelas,
       jenisKelamin: item.jk,
       tempatTanggalLahir: `Batam, ${String((idx % 28) + 1).padStart(2, '0')} Mei 2014`,
-      ruangId: isFirstRoom ? r1 : r2,
-      nomorMeja: isFirstRoom ? idx + 1 : idx - 11,
+      ruangId: is6a ? room6a?.id || 'ruang-kelas-6a' : room6b?.id || 'ruang-kelas-6b',
+      nomorMeja: seatNo,
     };
   });
 };

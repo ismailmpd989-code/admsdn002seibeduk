@@ -1,7 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
 import http from 'http';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -1417,7 +1416,22 @@ Aturan Wajib:
 // Persistent shared state snapshot for Share & Publish continuity
 const PUBLIC_SNAPSHOT_PATH = path.resolve(__dirname, 'public', 'sims-latest-snapshot.json');
 const DIST_SNAPSHOT_PATH = path.resolve(__dirname, 'dist', 'sims-latest-snapshot.json');
+const TMP_SNAPSHOT_PATH = '/tmp/sims-latest-snapshot.json';
 const SNAPSHOT_HISTORY_DIR = path.resolve(__dirname, 'public', 'sims-snapshot-history');
+const TMP_SNAPSHOT_HISTORY_DIR = '/tmp/sims-snapshot-history';
+
+function getWritableHistoryDir(): string {
+  if (process.env.VERCEL) return TMP_SNAPSHOT_HISTORY_DIR;
+  try {
+    if (!fs.existsSync(SNAPSHOT_HISTORY_DIR)) {
+      fs.mkdirSync(SNAPSHOT_HISTORY_DIR, { recursive: true });
+    }
+    fs.accessSync(SNAPSHOT_HISTORY_DIR, fs.constants.W_OK);
+    return SNAPSHOT_HISTORY_DIR;
+  } catch {
+    return TMP_SNAPSHOT_HISTORY_DIR;
+  }
+}
 
 interface StoredSnapshotFile {
   updatedAt: number;
@@ -1522,21 +1536,22 @@ function isDefaultMockSnapshotServer(data?: Record<string, unknown> | null): boo
 function archiveSnapshotToHistory(snapshot: StoredSnapshotFile): void {
   try {
     if (isDefaultMockSnapshotServer(snapshot.data)) return;
-    if (!fs.existsSync(SNAPSHOT_HISTORY_DIR)) {
-      fs.mkdirSync(SNAPSHOT_HISTORY_DIR, { recursive: true });
+    const historyDir = getWritableHistoryDir();
+    if (!fs.existsSync(historyDir)) {
+      fs.mkdirSync(historyDir, { recursive: true });
     }
     const fileName = `snapshot-v${snapshot.version}-${snapshot.updatedAt}.json`;
-    const targetPath = path.resolve(SNAPSHOT_HISTORY_DIR, fileName);
+    const targetPath = path.resolve(historyDir, fileName);
     if (!fs.existsSync(targetPath)) {
       fs.writeFileSync(targetPath, JSON.stringify(snapshot), 'utf-8');
     }
 
     // Keep up to 12 newest history snapshots
     const entries = fs
-      .readdirSync(SNAPSHOT_HISTORY_DIR)
+      .readdirSync(historyDir)
       .filter((f) => /^snapshot-v\d+-\d+\.json$/.test(f))
       .map((f) => {
-        const full = path.resolve(SNAPSHOT_HISTORY_DIR, f);
+        const full = path.resolve(historyDir, f);
         const stat = fs.statSync(full);
         return { f, full, mtime: stat.mtimeMs };
       })
@@ -1555,7 +1570,7 @@ function archiveSnapshotToHistory(snapshot: StoredSnapshotFile): void {
 }
 
 function readLatestSnapshotFile(): StoredSnapshotFile | null {
-  const candidates = [PUBLIC_SNAPSHOT_PATH, DIST_SNAPSHOT_PATH];
+  const candidates = [TMP_SNAPSHOT_PATH, PUBLIC_SNAPSHOT_PATH, DIST_SNAPSHOT_PATH];
   for (const filePath of candidates) {
     try {
       if (fs.existsSync(filePath)) {
@@ -1583,19 +1598,33 @@ function readLatestSnapshotFile(): StoredSnapshotFile | null {
 
 function writeLatestSnapshotFile(snapshot: StoredSnapshotFile): void {
   const serialized = JSON.stringify(snapshot);
-  const publicDir = path.dirname(PUBLIC_SNAPSHOT_PATH);
-  if (!fs.existsSync(publicDir)) {
-    fs.mkdirSync(publicDir, { recursive: true });
+  try {
+    const tmpFile = `${TMP_SNAPSHOT_PATH}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, 'utf-8');
+    fs.renameSync(tmpFile, TMP_SNAPSHOT_PATH);
+  } catch {
+    // ignore /tmp write errors if unavailable
   }
-  const tmpPublic = `${PUBLIC_SNAPSHOT_PATH}.tmp`;
-  fs.writeFileSync(tmpPublic, serialized, 'utf-8');
-  fs.renameSync(tmpPublic, PUBLIC_SNAPSHOT_PATH);
 
-  const distDir = path.dirname(DIST_SNAPSHOT_PATH);
-  if (fs.existsSync(distDir)) {
-    const tmpDist = `${DIST_SNAPSHOT_PATH}.tmp`;
-    fs.writeFileSync(tmpDist, serialized, 'utf-8');
-    fs.renameSync(tmpDist, DIST_SNAPSHOT_PATH);
+  if (process.env.VERCEL) return;
+
+  try {
+    const publicDir = path.dirname(PUBLIC_SNAPSHOT_PATH);
+    if (!fs.existsSync(publicDir)) {
+      fs.mkdirSync(publicDir, { recursive: true });
+    }
+    const tmpPublic = `${PUBLIC_SNAPSHOT_PATH}.tmp`;
+    fs.writeFileSync(tmpPublic, serialized, 'utf-8');
+    fs.renameSync(tmpPublic, PUBLIC_SNAPSHOT_PATH);
+
+    const distDir = path.dirname(DIST_SNAPSHOT_PATH);
+    if (fs.existsSync(distDir)) {
+      const tmpDist = `${DIST_SNAPSHOT_PATH}.tmp`;
+      fs.writeFileSync(tmpDist, serialized, 'utf-8');
+      fs.renameSync(tmpDist, DIST_SNAPSHOT_PATH);
+    }
+  } catch (err) {
+    console.warn('Warning writing public/dist snapshot (fallback /tmp used):', err);
   }
 }
 
@@ -1677,18 +1706,21 @@ app.post('/api/sims-state', (req: Request, res: Response) => {
 app.get('/api/sims-state/history', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    if (!fs.existsSync(SNAPSHOT_HISTORY_DIR)) {
+    const historyDir = fs.existsSync(SNAPSHOT_HISTORY_DIR)
+      ? SNAPSHOT_HISTORY_DIR
+      : getWritableHistoryDir();
+    if (!fs.existsSync(historyDir)) {
       res.json({ items: [] });
       return;
     }
     const files = fs
-      .readdirSync(SNAPSHOT_HISTORY_DIR)
+      .readdirSync(historyDir)
       .filter((f) => /^snapshot-v\d+-\d+\.json$/.test(f));
 
     const items = files
       .map((fileName) => {
         try {
-          const full = path.resolve(SNAPSHOT_HISTORY_DIR, fileName);
+          const full = path.resolve(historyDir, fileName);
           const stat = fs.statSync(full);
           const parsed = JSON.parse(fs.readFileSync(full, 'utf-8')) as Partial<StoredSnapshotFile>;
           const profile = (parsed.data?.schoolProfile as Record<string, unknown>) || {};
@@ -1726,7 +1758,9 @@ app.post('/api/sims-state/restore-history', (req: Request, res: Response) => {
       res.status(400).json({ error: 'ID snapshot riwayat tidak valid.' });
       return;
     }
-    const targetPath = path.resolve(SNAPSHOT_HISTORY_DIR, safeName);
+    const primaryPath = path.resolve(SNAPSHOT_HISTORY_DIR, safeName);
+    const tmpPath = path.resolve(TMP_SNAPSHOT_HISTORY_DIR, safeName);
+    const targetPath = fs.existsSync(tmpPath) ? tmpPath : primaryPath;
     if (!fs.existsSync(targetPath)) {
       res.status(404).json({ error: 'File riwayat snapshot tidak ditemukan.' });
       return;
@@ -1815,6 +1849,7 @@ export const injectQuery = (url) => url;
       });
     }
 
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -1832,4 +1867,9 @@ export const injectQuery = (url) => url;
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;

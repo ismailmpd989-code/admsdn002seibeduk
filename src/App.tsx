@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Component, ErrorInfo, ReactNode, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Navbar } from './components/layout/Navbar';
 import { Sidebar } from './components/layout/Sidebar';
@@ -129,10 +129,80 @@ const MainLayout: React.FC = () => {
   );
 };
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, message: error?.message || 'Terjadi gangguan tampilan aplikasi.' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('SIMS ErrorBoundary caught:', error, info);
+  }
+
+  handleReload = () => {
+    window.location.reload();
+  };
+
+  handleSafeRecover = () => {
+    try {
+      const keysToClear = Object.keys(localStorage).filter(
+        (k) => k.startsWith('sims_sd_') && k !== 'sims_sd_emergency_local_backup_v1'
+      );
+      keysToClear.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      /* ignore */
+    }
+    window.location.reload();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 text-slate-900">
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-lg max-w-md w-full p-6 space-y-4">
+            <h1 className="text-lg font-bold text-slate-900">
+              Pemulihan Tampilan SIMS Nusantara
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Aplikasi mendeteksi gangguan rendering sementara ({this.state.message}). Muat ulang halaman atau pulihkan sinkronisasi dari server.
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={this.handleReload}
+                className="px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer"
+              >
+                Muat Ulang Halaman
+              </button>
+              <button
+                type="button"
+                onClick={this.handleSafeRecover}
+                className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-lg cursor-pointer"
+              >
+                Reset Cache & Sinkron Server
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <AppProvider>
-      <MainLayout />
-    </AppProvider>
+    <AppErrorBoundary>
+      <AppProvider>
+        <MainLayout />
+      </AppProvider>
+    </AppErrorBoundary>
   );
 }

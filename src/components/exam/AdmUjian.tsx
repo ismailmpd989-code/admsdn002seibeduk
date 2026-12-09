@@ -38,7 +38,8 @@ import {
 } from '../../types/exam';
 import {
   buildDemoAdmUjianState,
-  createInitialAdmUjianState,
+  normalizeRombelName,
+  syncAdmUjianWithMasterData,
 } from './examDefaults';
 import { AdmUjianPrintDocs } from './AdmUjianPrintDocs';
 import { formatTeacherDisplayName } from '../../utils/teacherHelpers';
@@ -170,80 +171,122 @@ export const AdmUjian: React.FC = () => {
     showToast('Kop surat dan identitas sekolah disinkronkan dengan Profil Sekolah.');
   };
 
-  // Sync Participants from Buku Induk Siswa
+  // Sync Participants & Rooms per Rombel from Data Induk SIMS
   const availableKelas = useMemo(() => {
     const set = new Set<string>();
-    students.forEach((s) => set.add(s.kelas));
-    return Array.from(set).sort();
+    students.forEach((s) => set.add(normalizeRombelName(s.kelas)));
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' })
+    );
   }, [students]);
+
+  const handleFullMasterSync = () => {
+    setState((prev) =>
+      syncAdmUjianWithMasterData({
+        prev,
+        schoolProfile,
+        students,
+        teachers,
+      })
+    );
+    showToast(
+      'ADM Ujian disinkronkan penuh dengan Data Induk SIMS (Profil, Guru, Siswa, dan Ruang per Rombel).'
+    );
+  };
 
   const handleSyncFromStudents = () => {
     const activeStudents = students.filter(
-      (s) => s.status === 'Aktif' && (syncKelasFilter === 'all' || s.kelas === syncKelasFilter)
+      (s) =>
+        s.status === 'Aktif' &&
+        (syncKelasFilter === 'all' || normalizeRombelName(s.kelas) === syncKelasFilter)
     );
     if (activeStudents.length === 0) {
       setErrorNotice('Tidak ada siswa aktif pada pilihan kelas tersebut.');
       return;
     }
 
-    const rooms = state.rooms.length > 0 ? state.rooms : createInitialAdmUjianState(schoolProfile, [], teachers).rooms;
-    const mapped: ExamParticipant[] = [];
-    let currentRoomIdx = 0;
-    let deskInRoom = 1;
+    setState((prev) =>
+      syncAdmUjianWithMasterData({
+        prev,
+        schoolProfile,
+        students,
+        teachers,
+        filterKelas: syncKelasFilter,
+      })
+    );
+    setShowSyncModal(false);
+    showToast(
+      `${activeStudents.length} peserta & ruang ujian per rombel berhasil disinkronkan dengan Data Induk SIMS.`
+    );
+  };
 
-    activeStudents.forEach((s, idx) => {
-      const targetRoom = rooms[currentRoomIdx] || rooms[rooms.length - 1];
-      const safeSid = s.id && s.id !== 'undefined' ? s.id : `row-${idx + 1}`;
-      mapped.push({
-        id: `peserta-${safeSid}-${idx + 1}`,
-        nomorPeserta: `26-${String(currentRoomIdx + 1).padStart(2, '0')}-${String(idx + 1).padStart(3, '0')}`,
-        nisn: s.nisn,
-        namaLengkap: s.namaLengkap,
-        kelas: s.kelas,
-        jenisKelamin: s.jenisKelamin,
-        tempatTanggalLahir: `${s.tempatLahir}, ${s.tanggalLahir}`,
-        ruangId: targetRoom.id,
-        nomorMeja: deskInRoom,
-        asalSiswaId: safeSid,
+  // Samakan kelas dengan ruangnya sesuai rombel & rapikan nomor meja/peserta
+  const handleAutoDistributeRooms = () => {
+    if (state.participants.length === 0) return;
+
+    const isDemoMode = state.participants.some((p) => p.id.startsWith('demo-peserta-'));
+    if (!isDemoMode && students.some((s) => s.status === 'Aktif')) {
+      setState((prev) =>
+        syncAdmUjianWithMasterData({
+          prev,
+          schoolProfile,
+          students,
+          teachers,
+        })
+      );
+      showToast('Kelas, ruang ujian per rombel, nomor peserta, dan nomor meja berhasil disamakan.');
+      return;
+    }
+
+    // Mode data manual/demo: kelompokkan peserta sesuai kelas -> ruang yang namanya cocok
+    const rombelOrder = Array.from(
+      new Set(state.participants.map((p) => normalizeRombelName(p.kelas)))
+    ).sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+
+    const nextRooms: ExamRoom[] = rombelOrder.map((rombel, idx) => {
+      const existing = state.rooms.find((r) =>
+        r.namaRuang.toLowerCase().includes(rombel.toLowerCase())
+      );
+      if (existing) return existing;
+      const slug = rombel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      const shortCode = rombel.replace(/^kelas\s+/i, '').replace(/[^a-zA-Z0-9]+/g, '').toUpperCase();
+      return {
+        id: `ruang-${slug || idx + 1}`,
+        kodeRuang: shortCode ? `R-${shortCode}` : `R-${String(idx + 1).padStart(2, '0')}`,
+        namaRuang: /^ruang\s/i.test(rombel) ? rombel : `Ruang ${rombel}`,
+        lokasi: `Ruang Belajar ${rombel}`,
+        kapasitas: 16,
+        kolomMeja: 4,
+        pengawas1: state.rooms[idx]?.pengawas1 || 'Guru Pengawas 1',
+        nipPengawas1: state.rooms[idx]?.nipPengawas1 || '-',
+        pengawas2: state.rooms[idx]?.pengawas2 || 'Guru Pengawas 2',
+        nipPengawas2: state.rooms[idx]?.nipPengawas2 || '-',
+      };
+    });
+
+    const updated: ExamParticipant[] = [];
+    rombelOrder.forEach((rombel, rIdx) => {
+      const targetRoom = nextRooms[rIdx];
+      const inRombel = state.participants
+        .filter((p) => normalizeRombelName(p.kelas) === rombel)
+        .sort((a, b) => a.namaLengkap.localeCompare(b.namaLengkap, 'id', { sensitivity: 'base' }));
+      inRombel.forEach((p, seatIdx) => {
+        updated.push({
+          ...p,
+          kelas: rombel,
+          ruangId: targetRoom.id,
+          nomorMeja: seatIdx + 1,
+          nomorPeserta: `26-${String(rIdx + 1).padStart(2, '0')}-${String(seatIdx + 1).padStart(3, '0')}`,
+        });
       });
-
-      deskInRoom += 1;
-      if (deskInRoom > targetRoom.kapasitas && currentRoomIdx < rooms.length - 1) {
-        currentRoomIdx += 1;
-        deskInRoom = 1;
-      }
     });
 
     updateState((prev) => ({
       ...prev,
-      participants: mapped,
+      rooms: nextRooms,
+      participants: updated,
     }));
-    setShowSyncModal(false);
-    showToast(`${mapped.length} peserta ujian berhasil disinkronkan dari Buku Induk Siswa.`);
-  };
-
-  // Auto-distribute rooms & desk numbers
-  const handleAutoDistributeRooms = () => {
-    if (state.rooms.length === 0 || state.participants.length === 0) return;
-    let roomIdx = 0;
-    let deskNo = 1;
-    const updated = state.participants.map((p, idx) => {
-      const room = state.rooms[roomIdx] || state.rooms[state.rooms.length - 1];
-      const nextItem: ExamParticipant = {
-        ...p,
-        ruangId: room.id,
-        nomorMeja: deskNo,
-        nomorPeserta: `26-${String(roomIdx + 1).padStart(2, '0')}-${String(idx + 1).padStart(3, '0')}`,
-      };
-      deskNo += 1;
-      if (deskNo > room.kapasitas && roomIdx < state.rooms.length - 1) {
-        roomIdx += 1;
-        deskNo = 1;
-      }
-      return nextItem;
-    });
-    updateState((prev) => ({ ...prev, participants: updated }));
-    showToast('Nomor peserta, ruang ujian, dan nomor meja berhasil didistribusikan ulang.');
+    showToast('Setiap kelas telah disamakan dengan ruang ujian sesuai rombelnya.');
   };
 
   // Backup & Restore JSON
@@ -771,9 +814,17 @@ export const AdmUjian: React.FC = () => {
 
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs">
-                    <span className="text-slate-600 block text-[10px]">Status Penyimpanan</span>
-                    <span className="font-bold text-emerald-700">Tersimpan di Browser</span>
+                    <span className="text-slate-600 block text-[10px]">Sinkronisasi Data Induk</span>
+                    <span className="font-bold text-emerald-700">Otomatis · Ruang = Rombel</span>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleFullMasterSync}
+                    className="px-3.5 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Sinkron Penuh Data Induk
+                  </button>
                   <button
                     type="button"
                     onClick={handleSyncSchoolProfile}
@@ -1080,7 +1131,7 @@ export const AdmUjian: React.FC = () => {
                     className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
                   >
                     <Shuffle className="w-3.5 h-3.5" />
-                    Bagi Ruang Otomatis
+                    Samakan Ruang per Rombel
                   </button>
                   <button
                     type="button"
@@ -1204,17 +1255,27 @@ export const AdmUjian: React.FC = () => {
                       Ruang Ujian & Pengawas Ruang ({state.rooms.length} Ruang)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Atur kapasitas kursi, jumlah kolom denah meja, serta pengawas di setiap ruang.
+                      Ruang ujian disamakan otomatis dengan kelas/rombel siswa di Buku Induk dan pengawas diambil dari Data Guru SIMS.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={openAddRoom}
-                    className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg flex items-center gap-1.5 cursor-pointer self-start"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Tambah Ruang Ujian
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 self-start">
+                    <button
+                      type="button"
+                      onClick={handleFullMasterSync}
+                      className="px-3.5 py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Samakan Ruang & Panitia Rombel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openAddRoom}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Tambah Ruang Ujian
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -32,7 +32,12 @@ import {
   initialCurriculumDocuments,
   initialThemeConfig
 } from '../data/mockData';
-import { ADM_UJIAN_STORAGE_KEY, createInitialAdmUjianState } from '../components/exam/examDefaults';
+import {
+  ADM_UJIAN_STORAGE_KEY,
+  createInitialAdmUjianState,
+  normalizeRombelName,
+  syncAdmUjianWithMasterData,
+} from '../components/exam/examDefaults';
 import {
   SimsSharedSnapshotData,
   fetchLatestServerSnapshot,
@@ -190,6 +195,22 @@ const ensureUniqueIds = <T extends { id?: string }>(items: T[], prefix: string):
   });
 };
 
+const safeParseLocalStorage = <T,>(
+  key: string,
+  fallback: T,
+  validator?: (value: unknown) => boolean
+): T => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw === '') return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    if (validator && !validator(parsed)) return fallback;
+    return parsed as T;
+  } catch {
+    return fallback;
+  }
+};
+
 const normalizeAdmUjianState = (adm: AdmUjianState): AdmUjianState => ({
   ...adm,
   participants: Array.isArray(adm.participants)
@@ -200,132 +221,216 @@ const normalizeAdmUjianState = (adm: AdmUjianState): AdmUjianState => ({
   schedules: Array.isArray(adm.schedules) ? ensureUniqueIds(adm.schedules, 'jdw') : [],
 });
 
-export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [schoolProfile, setSchoolProfile] = useState<SchoolProfile>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.PROFILE);
-    return saved ? JSON.parse(saved) : initialSchoolProfile;
+const needsMasterDataAdmSync = (
+  adm: AdmUjianState,
+  schoolProfile: SchoolProfile,
+  students: Student[]
+): boolean => {
+  const isDemoMode = adm.participants.some((p) => p.id.startsWith('demo-peserta-'));
+  if (isDemoMode) return false;
+
+  if (
+    adm.settings.namaSekolah !== schoolProfile.namaSekolah ||
+    adm.settings.kepalaSekolah !== schoolProfile.kepalaSekolah ||
+    adm.settings.npsn !== schoolProfile.npsn
+  ) {
+    return true;
+  }
+
+  const activeStudents = students.filter((s) => s.status === 'Aktif');
+  if (activeStudents.length === 0) return false;
+
+  const hasLegacyGenericRooms = adm.rooms.some(
+    (r) => r.id === 'ruang-01' || r.id === 'ruang-02' || /^Ruang Ujian 0[12]$/i.test(r.namaRuang)
+  );
+  if (hasLegacyGenericRooms) return true;
+
+  const distinctRombels = new Set(activeStudents.map((s) => normalizeRombelName(s.kelas)));
+  if (adm.rooms.length !== distinctRombels.size) return true;
+  if (adm.participants.length !== activeStudents.length) return true;
+
+  const roomById = new Map(adm.rooms.map((r) => [r.id, r]));
+  const hasMismatchedParticipantRoom = adm.participants.some((p) => {
+    const room = roomById.get(p.ruangId);
+    if (!room) return true;
+    const pRombel = normalizeRombelName(p.kelas).toLowerCase();
+    return !room.namaRuang.toLowerCase().includes(pRombel);
   });
 
+  return hasMismatchedParticipantRoom;
+};
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [schoolProfile, setSchoolProfile] = useState<SchoolProfile>(() =>
+    safeParseLocalStorage<SchoolProfile>(
+      STORAGE_KEYS.PROFILE,
+      initialSchoolProfile,
+      (v) => Boolean(v && typeof v === 'object' && 'namaSekolah' in v)
+    )
+  );
+
   const [users, setUsers] = useState<UserAccount[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.USERS);
-    const parsed: UserAccount[] = saved ? JSON.parse(saved) : initialUsers;
-    return Array.isArray(parsed)
-      ? ensureUniqueIds(parsed.map(migrateLegacyAdminUser), 'usr')
-      : initialUsers;
+    const parsed = safeParseLocalStorage<UserAccount[]>(
+      STORAGE_KEYS.USERS,
+      initialUsers,
+      (v) => Array.isArray(v) && v.length > 0
+    );
+    return ensureUniqueIds(parsed.map(migrateLegacyAdminUser), 'usr');
   });
 
   const [currentUser, setCurrentUser] = useState<UserAccount>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.CURRENT_USER);
-    if (saved) {
-      try {
-        return migrateLegacyAdminUser(JSON.parse(saved));
-      } catch (e) { /* ignore */ }
-    }
-    return initialUsers[0]; // Super Admin by default
+    const parsed = safeParseLocalStorage<UserAccount>(
+      STORAGE_KEYS.CURRENT_USER,
+      initialUsers[0],
+      (v) => Boolean(v && typeof v === 'object' && 'username' in v && 'role' in v)
+    );
+    return migrateLegacyAdminUser(parsed);
   });
 
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.AUTH_STATUS);
-    return saved !== null ? JSON.parse(saved) : true;
-  });
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() =>
+    safeParseLocalStorage<boolean>(
+      STORAGE_KEYS.AUTH_STATUS,
+      true,
+      (v) => typeof v === 'boolean'
+    )
+  );
 
   const [students, setStudents] = useState<Student[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.STUDENTS);
-    const parsed: Student[] = saved ? JSON.parse(saved) : initialStudents;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'std') : initialStudents;
+    const parsed = safeParseLocalStorage<Student[]>(
+      STORAGE_KEYS.STUDENTS,
+      initialStudents,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'std');
   });
 
   const [teachers, setTeachers] = useState<Teacher[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.TEACHERS);
-    const parsed: Teacher[] = saved ? JSON.parse(saved) : initialTeachers;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'tch') : initialTeachers;
+    const parsed = safeParseLocalStorage<Teacher[]>(
+      STORAGE_KEYS.TEACHERS,
+      initialTeachers,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'tch');
   });
 
   const [attendance, setAttendance] = useState<AttendanceRecord[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.ATTENDANCE);
-    const parsed: AttendanceRecord[] = saved ? JSON.parse(saved) : initialAttendance;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'att') : initialAttendance;
+    const parsed = safeParseLocalStorage<AttendanceRecord[]>(
+      STORAGE_KEYS.ATTENDANCE,
+      initialAttendance,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'att');
   });
 
-  const [picketLog, setPicketLog] = useState<PicketLog>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.PICKET);
-    return saved ? JSON.parse(saved) : initialPicketLog;
-  });
+  const [picketLog, setPicketLog] = useState<PicketLog>(() =>
+    safeParseLocalStorage<PicketLog>(
+      STORAGE_KEYS.PICKET,
+      initialPicketLog,
+      (v) => Boolean(v && typeof v === 'object' && 'tanggal' in v)
+    )
+  );
 
   const [picketLogsByDate, setPicketLogsByDate] = useState<Record<string, PicketLog>>(() => {
-    const savedMap = localStorage.getItem(STORAGE_KEYS.PICKET_BY_DATE);
-    if (savedMap) {
-      try {
-        const parsed = JSON.parse(savedMap) as Record<string, PicketLog>;
-        if (parsed && typeof parsed === 'object') return parsed;
-      } catch {
-        /* ignore */
-      }
-    }
-    const savedCurrent = localStorage.getItem(STORAGE_KEYS.PICKET);
-    const baseLog: PicketLog = savedCurrent ? JSON.parse(savedCurrent) : initialPicketLog;
+    const parsedMap = safeParseLocalStorage<Record<string, PicketLog> | null>(
+      STORAGE_KEYS.PICKET_BY_DATE,
+      null,
+      (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v))
+    );
+    if (parsedMap && Object.keys(parsedMap).length > 0) return parsedMap;
+
+    const baseLog = safeParseLocalStorage<PicketLog>(
+      STORAGE_KEYS.PICKET,
+      initialPicketLog,
+      (v) => Boolean(v && typeof v === 'object' && 'tanggal' in v)
+    );
     return { [baseLog.tanggal]: baseLog };
   });
 
   const [letters, setLetters] = useState<SchoolLetter[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.LETTERS);
-    const parsed: SchoolLetter[] = saved ? JSON.parse(saved) : initialLetters;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'ltr') : initialLetters;
+    const parsed = safeParseLocalStorage<SchoolLetter[]>(
+      STORAGE_KEYS.LETTERS,
+      initialLetters,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'ltr');
   });
 
   const [events, setEvents] = useState<SchoolEvent[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.EVENTS);
-    const parsed: SchoolEvent[] = saved ? JSON.parse(saved) : initialEvents;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed.map(migrateLegacyEvent), 'ev') : initialEvents;
+    const parsed = safeParseLocalStorage<SchoolEvent[]>(
+      STORAGE_KEYS.EVENTS,
+      initialEvents,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed.map(migrateLegacyEvent), 'ev');
   });
 
   const [documentations, setDocumentations] = useState<ActivityDocumentation[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.DOCS);
-    const parsed: ActivityDocumentation[] = saved ? JSON.parse(saved) : initialDocumentations;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'doc') : initialDocumentations;
+    const parsed = safeParseLocalStorage<ActivityDocumentation[]>(
+      STORAGE_KEYS.DOCS,
+      initialDocumentations,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'doc');
   });
 
   const [grades, setGrades] = useState<AcademicGrade[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.GRADES);
-    const parsed: AcademicGrade[] = saved ? JSON.parse(saved) : initialAcademicGrades;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'grd') : initialAcademicGrades;
+    const parsed = safeParseLocalStorage<AcademicGrade[]>(
+      STORAGE_KEYS.GRADES,
+      initialAcademicGrades,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'grd');
   });
 
   const [curriculumDocs, setCurriculumDocs] = useState<CurriculumDocument[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.CURRICULUM);
-    const parsed: CurriculumDocument[] = saved ? JSON.parse(saved) : initialCurriculumDocuments;
-    return Array.isArray(parsed) ? ensureUniqueIds(parsed, 'cur') : initialCurriculumDocuments;
+    const parsed = safeParseLocalStorage<CurriculumDocument[]>(
+      STORAGE_KEYS.CURRICULUM,
+      initialCurriculumDocuments,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed, 'cur');
   });
 
-  const [themeConfig, setThemeConfig] = useState<ThemeConfig>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.THEME);
-    return saved ? JSON.parse(saved) : initialThemeConfig;
-  });
+  const [themeConfig, setThemeConfig] = useState<ThemeConfig>(() =>
+    safeParseLocalStorage<ThemeConfig>(
+      STORAGE_KEYS.THEME,
+      initialThemeConfig,
+      (v) => Boolean(v && typeof v === 'object' && 'primaryColor' in v)
+    )
+  );
 
   const [notifications, setNotifications] = useState<NotificationItem[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.NOTIFICATIONS);
-    const parsed: NotificationItem[] = saved ? JSON.parse(saved) : initialNotifications;
-    return Array.isArray(parsed)
-      ? ensureUniqueIds(parsed.map(migrateLegacyNotification), 'notif')
-      : initialNotifications;
+    const parsed = safeParseLocalStorage<NotificationItem[]>(
+      STORAGE_KEYS.NOTIFICATIONS,
+      initialNotifications,
+      Array.isArray
+    );
+    return ensureUniqueIds(parsed.map(migrateLegacyNotification), 'notif');
   });
 
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.SOUND);
-    return saved !== null ? JSON.parse(saved) : true;
-  });
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
+    safeParseLocalStorage<boolean>(
+      STORAGE_KEYS.SOUND,
+      true,
+      (v) => typeof v === 'boolean'
+    )
+  );
 
   const [admUjianState, setAdmUjianState] = useState<AdmUjianState>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEYS.ADM_UJIAN);
-      if (saved) {
-        const parsed = JSON.parse(saved) as AdmUjianState;
-        if (parsed?.settings && Array.isArray(parsed?.participants)) {
-          return normalizeAdmUjianState(parsed);
-        }
-      }
-    } catch {
-      /* ignore */
+    const parsed = safeParseLocalStorage<AdmUjianState | null>(
+      STORAGE_KEYS.ADM_UJIAN,
+      null,
+      (v) =>
+        Boolean(
+          v &&
+            typeof v === 'object' &&
+            'settings' in v &&
+            'participants' in v &&
+            Array.isArray((v as AdmUjianState).participants)
+        )
+    );
+    if (parsed) {
+      return normalizeAdmUjianState(parsed);
     }
     return createInitialAdmUjianState(initialSchoolProfile, initialStudents, initialTeachers);
   });
@@ -487,6 +592,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       /* ignore */
     }
   }, [admUjianState]);
+
+  // Auto-sync ADM Ujian with Data Induk SIMS (Profil Sekolah, Buku Induk Siswa per Rombel, Data Guru)
+  const masterDataSignatureRef = useRef<string | null>(null);
+  useEffect(() => {
+    const masterSignature = JSON.stringify({
+      profile: {
+        namaSekolah: schoolProfile.namaSekolah,
+        npsn: schoolProfile.npsn,
+        alamat: schoolProfile.alamat,
+        kotaKabupaten: schoolProfile.kotaKabupaten,
+        kodePos: schoolProfile.kodePos,
+        telepon: schoolProfile.telepon,
+        email: schoolProfile.email,
+        website: schoolProfile.website,
+        akreditasi: schoolProfile.akreditasi,
+        kepalaSekolah: schoolProfile.kepalaSekolah,
+        nipKepalaSekolah: schoolProfile.nipKepalaSekolah,
+        tahunAjaranAktif: schoolProfile.tahunAjaranAktif,
+        semesterAktif: schoolProfile.semesterAktif,
+      },
+      students: students
+        .filter((s) => s.status === 'Aktif')
+        .map((s) => ({
+          id: s.id,
+          nisn: s.nisn,
+          namaLengkap: s.namaLengkap,
+          kelas: s.kelas,
+          jenisKelamin: s.jenisKelamin,
+          tempatLahir: s.tempatLahir,
+          tanggalLahir: s.tanggalLahir,
+        })),
+      teachers: teachers
+        .filter((t) => t.isActive)
+        .map((t) => ({
+          id: t.id,
+          namaLengkap: t.namaLengkap,
+          gelar: t.gelar,
+          nip: t.nip,
+          jabatan: t.jabatan,
+          mataPelajaran: t.mataPelajaran,
+        })),
+    });
+
+    const masterChanged =
+      masterDataSignatureRef.current !== null &&
+      masterDataSignatureRef.current !== masterSignature;
+    masterDataSignatureRef.current = masterSignature;
+
+    setAdmUjianState((prev) => {
+      if (!masterChanged && !needsMasterDataAdmSync(prev, schoolProfile, students)) {
+        return prev;
+      }
+      return syncAdmUjianWithMasterData({
+        prev,
+        schoolProfile,
+        students,
+        teachers,
+      });
+    });
+  }, [schoolProfile, students, teachers]);
 
   const applyServerSnapshotData = useCallback((data: Partial<SimsSharedSnapshotData>) => {
     suppressNextPushRef.current = true;
