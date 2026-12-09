@@ -1,0 +1,6 @@
+{
+  "name": "SIMS Nusantara - Sistem Administrasi Sekolah Terpadu",
+  "description": "Aplikasi administrasi sekolah terpadu untuk buku induk siswa & guru, absen harian, jurnal piket, persuratan, agenda kegiatan, dokumentasi medsos, dan pemantauan progres akademik real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
